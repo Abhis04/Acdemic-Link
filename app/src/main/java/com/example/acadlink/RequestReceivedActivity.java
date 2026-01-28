@@ -2,8 +2,12 @@ package com.example.acadlink;
 
 import android.os.Bundle;
 import android.util.Log;
+import android.view.Gravity;
+import android.view.LayoutInflater;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.ImageButton;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -26,16 +30,24 @@ import com.google.firebase.database.FirebaseDatabase;
 import com.google.firebase.database.ServerValue;
 import com.google.firebase.database.ValueEventListener;
 
-import android.view.LayoutInflater;
-import android.view.ViewGroup;
-import android.view.View;
-import android.widget.TextView;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.util.TypedValue;
 
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Calendar;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
+/**
+ * RequestReceivedActivity (modified to add date headers grouped as Today/Yesterday/dd MMM yyyy)
+ *
+ * NOTE: I kept everything else the same and added grouping + header views.
+ */
 public class RequestReceivedActivity extends AppCompatActivity {
 
     private static final String TAG = "RequestReceived";
@@ -107,7 +119,7 @@ public class RequestReceivedActivity extends AppCompatActivity {
 
                     if (total == 0) {
                         // nothing to show
-                        adapter.notifyDataSetChanged();
+                        adapter.rebuildAndNotify();
                         return;
                     }
 
@@ -130,7 +142,9 @@ public class RequestReceivedActivity extends AppCompatActivity {
                             r.requesterName = requesterNameFromDb;
                             r.projectTitle = safeString(reqSnap.child("projectTitle").getValue());
                             r.status = safeString(reqSnap.child("status").getValue());
-                            r.requestedAt = reqSnap.child("requestedAt").getValue();
+                            r.requestedAt = reqSnap.child("requestedAt").getValue(); // keep original
+                            // If timestamp missing, attempt "timestamp" fallback
+                            if (r.requestedAt == null) r.requestedAt = reqSnap.child("timestamp").getValue();
 
                             // If the stored name is missing or looks like a registration number, fetch Users/{uid}
                             if ((requesterNameFromDb == null || requesterNameFromDb.trim().isEmpty()) ||
@@ -177,7 +191,7 @@ public class RequestReceivedActivity extends AppCompatActivity {
                                             if (pending[0] == 0) {
                                                 items.clear();
                                                 for (RequestItem it : temp) if (it != null) items.add(it);
-                                                runOnUiThread(() -> adapter.notifyDataSetChanged());
+                                                runOnUiThread(() -> adapter.rebuildAndNotify());
                                             }
                                         }
                                     }
@@ -190,7 +204,7 @@ public class RequestReceivedActivity extends AppCompatActivity {
                                         if (pending[0] == 0) {
                                             items.clear();
                                             for (RequestItem it : temp) if (it != null) items.add(it);
-                                            runOnUiThread(() -> adapter.notifyDataSetChanged());
+                                            runOnUiThread(() -> adapter.rebuildAndNotify());
                                         }
                                     }
                                 });
@@ -205,12 +219,12 @@ public class RequestReceivedActivity extends AppCompatActivity {
                     if (pending[0] == 0) {
                         items.clear();
                         for (RequestItem it : temp) if (it != null) items.add(it);
-                        adapter.notifyDataSetChanged();
+                        adapter.rebuildAndNotify();
                     }
 
                 } catch (Exception e) {
                     Log.e(TAG, "parse error", e);
-                    adapter.notifyDataSetChanged();
+                    adapter.rebuildAndNotify();
                 }
             }
             @Override public void onCancelled(@NonNull DatabaseError error) {}
@@ -266,85 +280,180 @@ public class RequestReceivedActivity extends AppCompatActivity {
         Object requestedAt;
     }
 
-    private class RequestsAdapter extends RecyclerView.Adapter<RequestsAdapter.VH> {
+    /**
+     * Adapter now supports simple headers. It builds an internal display list with header entries
+     * derived from items[] grouped by date label. The underlying items[] list is unchanged and
+     * indices stored in DisplayEntry.itemIndex point back to that original list.
+     */
+    private class RequestsAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
 
-        @NonNull
-        @Override
-        public VH onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
-            View v = LayoutInflater.from(parent.getContext()).inflate(R.layout.item_request_received, parent, false);
-            return new VH(v);
+        private static final int TYPE_HEADER = 0;
+        private static final int TYPE_ITEM = 1;
+
+        private final List<DisplayEntry> display = new ArrayList<>();
+
+        // Helper: rebuild display list from items
+        private void rebuildDisplay() {
+            display.clear();
+            if (items.isEmpty()) return;
+
+            // Build grouping map based on formatted date label (newest first: preserve order of items which was set by loader)
+            Map<String, List<Integer>> grouped = new LinkedHashMap<>();
+            for (int i = 0; i < items.size(); i++) {
+                RequestItem it = items.get(i);
+                long ts = 0L;
+                try {
+                    if (it.requestedAt instanceof Number) ts = ((Number) it.requestedAt).longValue();
+                    else if (it.requestedAt instanceof String) ts = Long.parseLong(((String) it.requestedAt).trim());
+                } catch (Exception ignored) {}
+                String label = formatDateLabelForGrouping(ts);
+                // if label is empty, collapse to a single empty group (so label could be "")
+                if (!grouped.containsKey(label)) grouped.put(label, new ArrayList<>());
+                grouped.get(label).add(i);
+            }
+
+            // Insert groups into display list in the same order as grouped map
+            for (Map.Entry<String, List<Integer>> e : grouped.entrySet()) {
+                String lbl = e.getKey();
+                // Add header if label non-empty (we still add even if empty to keep grouping consistent)
+                DisplayEntry header = new DisplayEntry();
+                header.isHeader = true;
+                header.headerLabel = lbl;
+                header.itemIndex = -1;
+                display.add(header);
+                for (Integer idx : e.getValue()) {
+                    DisplayEntry de = new DisplayEntry();
+                    de.isHeader = false;
+                    de.headerLabel = null;
+                    de.itemIndex = idx;
+                    display.add(de);
+                }
+            }
+        }
+
+        /**
+         * New public helper that must be called instead of overriding notifyDataSetChanged().
+         * Rebuilds the display list and then triggers the real (final) notifyDataSetChanged().
+         */
+        public void rebuildAndNotify() {
+            rebuildDisplay();
+            // call the real notifyDataSetChanged on the superclass
+            super.notifyDataSetChanged();
         }
 
         @Override
-        public void onBindViewHolder(@NonNull VH holder, int position) {
-            RequestItem r = items.get(position);
+        public int getItemViewType(int position) {
+            DisplayEntry de = display.get(position);
+            return de.isHeader ? TYPE_HEADER : TYPE_ITEM;
+        }
 
-            // show requester name as "Request from: <name>" (matches reference)
-            holder.tvFrom.setText("Request from: " + (r.requesterName != null ? r.requesterName : "Unknown"));
-            holder.tvMsg.setText("Has Requested to Download Your Project");
-            holder.tvTitle.setText("Title : " + (r.projectTitle != null ? r.projectTitle : "N/A"));
-            holder.tvStatus.setText("Status: " + (r.status != null ? r.status : "Pending"));
+        @NonNull
+        @Override
+        public RecyclerView.ViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
+            if (viewType == TYPE_HEADER) {
+                // create the small wrap_content pill
+                TextView tv = makeDateHeaderView(null);
 
-            boolean isPending = "Pending".equalsIgnoreCase(r.status) || r.status == null || r.status.isEmpty();
+                // create a full-width container that centers the pill horizontally
+                LinearLayout container = new LinearLayout(parent.getContext());
+                RecyclerView.LayoutParams parentParams = new RecyclerView.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                );
+                parentParams.setMargins(0, dp(8), 0, dp(6));
+                container.setLayoutParams(parentParams);
+                container.setOrientation(LinearLayout.VERTICAL);
+                container.setGravity(Gravity.CENTER_HORIZONTAL);
 
-            // Accept/Reject should only be visible when pending
-            holder.btnAccept.setVisibility(isPending ? View.VISIBLE : View.GONE);
-            holder.btnReject.setVisibility(isPending ? View.VISIBLE : View.GONE);
+                container.addView(tv);
 
-            // IMPORTANT: uploader (receiver) page must NOT show download button for themselves.
-            // The download action should appear only in the requester's "Requests Sent" UI.
-            holder.btnDownloadAllowed.setVisibility(View.GONE);
+                return new HeaderVH(container);
+            } else {
+                View v = LayoutInflater.from(parent.getContext()).inflate(R.layout.item_request_received, parent, false);
+                return new VH(v);
+            }
+        }
 
-            // Accept handler: immediately disable both buttons & update UI locally
-            holder.btnAccept.setOnClickListener(v -> {
-                // immediate UI feedback: disable both buttons
-                holder.btnAccept.setEnabled(false);
-                holder.btnReject.setEnabled(false);
-                holder.btnAccept.setAlpha(0.5f);
-                holder.btnReject.setAlpha(0.5f);
+        @Override
+        public void onBindViewHolder(@NonNull RecyclerView.ViewHolder holderBase, int position) {
+            DisplayEntry de = display.get(position);
+            if (de.isHeader) {
+                HeaderVH h = (HeaderVH) holderBase;
+                String text = de.headerLabel != null ? de.headerLabel : "";
+                h.tv.setText(text);
+            } else {
+                VH holder = (VH) holderBase;
+                RequestItem r = items.get(de.itemIndex);
+                holder.realIndex = de.itemIndex; // store original items[] index
 
-                // set local state & update status text immediately
-                String oldStatus = r.status != null ? r.status : "Pending";
-                r.status = "Accepted";
-                holder.tvStatus.setText("Status: Accepted");
-                holder.btnAccept.setVisibility(View.GONE);
-                holder.btnReject.setVisibility(View.GONE);
+                // show requester name as "Request from: <name>" (matches reference)
+                holder.tvFrom.setText("Request from: " + (r.requesterName != null ? r.requesterName : "Unknown"));
+                holder.tvMsg.setText("Has Requested to Download Your Project");
+                holder.tvTitle.setText("Title : " + (r.projectTitle != null ? r.projectTitle : "N/A"));
+                holder.tvStatus.setText("Status: " + (r.status != null ? r.status : "Pending"));
 
-                // perform DB update; if it fails, revert local UI via adapter notification
-                updateStatusForRequest(r, "Accepted", holder.getAdapterPosition(), oldStatus);
-            });
+                boolean isPending = "Pending".equalsIgnoreCase(r.status) || r.status == null || r.status.isEmpty();
 
-            // Reject handler: same UX as accept (disable, update local UI)
-            holder.btnReject.setOnClickListener(v -> {
-                holder.btnAccept.setEnabled(false);
-                holder.btnReject.setEnabled(false);
-                holder.btnAccept.setAlpha(0.5f);
-                holder.btnReject.setAlpha(0.5f);
+                // Accept/Reject should only be visible when pending
+                holder.btnAccept.setVisibility(isPending ? View.VISIBLE : View.GONE);
+                holder.btnReject.setVisibility(isPending ? View.VISIBLE : View.GONE);
 
-                String oldStatus = r.status != null ? r.status : "Pending";
-                r.status = "Rejected";
-                holder.tvStatus.setText("Status: Rejected");
-                holder.btnAccept.setVisibility(View.GONE);
-                holder.btnReject.setVisibility(View.GONE);
+                // IMPORTANT: uploader (receiver) page must NOT show download button for themselves.
+                // The download action should appear only in the requester's "Requests Sent" UI.
+                holder.btnDownloadAllowed.setVisibility(View.GONE);
 
-                updateStatusForRequest(r, "Rejected", holder.getAdapterPosition(), oldStatus);
-            });
+                // Accept handler: immediately disable both buttons & update UI locally
+                holder.btnAccept.setOnClickListener(v -> {
+                    // immediate UI feedback: disable both buttons
+                    holder.btnAccept.setEnabled(false);
+                    holder.btnReject.setEnabled(false);
+                    holder.btnAccept.setAlpha(0.5f);
+                    holder.btnReject.setAlpha(0.5f);
 
-            // The download button is intentionally not wired for uploader's view.
-            holder.btnDownloadAllowed.setOnClickListener(v -> {
-                // safety fallback in case visibility was toggled externally
-                Toast.makeText(RequestReceivedActivity.this, "This action is for the requester only.", Toast.LENGTH_SHORT).show();
-            });
+                    // set local state & update status text immediately
+                    String oldStatus = r.status != null ? r.status : "Pending";
+                    r.status = "Accepted";
+                    holder.tvStatus.setText("Status: Accepted");
+                    holder.btnAccept.setVisibility(View.GONE);
+                    holder.btnReject.setVisibility(View.GONE);
+
+                    // perform DB update; pass realIndex (items[] index) rather than adapter position
+                    updateStatusForRequest(r, "Accepted", holder.realIndex, oldStatus);
+                });
+
+                // Reject handler: same UX as accept (disable, update local UI)
+                holder.btnReject.setOnClickListener(v -> {
+                    holder.btnAccept.setEnabled(false);
+                    holder.btnReject.setEnabled(false);
+                    holder.btnAccept.setAlpha(0.5f);
+                    holder.btnReject.setAlpha(0.5f);
+
+                    String oldStatus = r.status != null ? r.status : "Pending";
+                    r.status = "Rejected";
+                    holder.tvStatus.setText("Status: Rejected");
+                    holder.btnAccept.setVisibility(View.GONE);
+                    holder.btnReject.setVisibility(View.GONE);
+
+                    updateStatusForRequest(r, "Rejected", holder.realIndex, oldStatus);
+                });
+
+                // The download button is intentionally not wired for uploader's view.
+                holder.btnDownloadAllowed.setOnClickListener(v -> {
+                    // safety fallback in case visibility was toggled externally
+                    Toast.makeText(RequestReceivedActivity.this, "This action is for the requester only.", Toast.LENGTH_SHORT).show();
+                });
+            }
         }
 
         @Override
         public int getItemCount() {
-            return items.size();
+            return display.size();
         }
 
         class VH extends RecyclerView.ViewHolder {
             TextView tvFrom, tvMsg, tvTitle, tvStatus;
             MaterialButton btnAccept, btnReject, btnDownloadAllowed;
+            int realIndex = -1; // index in items[]
 
             VH(View v) {
                 super(v);
@@ -357,6 +466,30 @@ public class RequestReceivedActivity extends AppCompatActivity {
                 btnDownloadAllowed = v.findViewById(R.id.btn_download_allowed);
             }
         }
+
+        class HeaderVH extends RecyclerView.ViewHolder {
+            TextView tv;
+            HeaderVH(View v) {
+                super(v);
+                // If we were passed the container, pick its first child as the TextView pill
+                if (v instanceof ViewGroup && ((ViewGroup) v).getChildCount() > 0
+                        && ((ViewGroup) v).getChildAt(0) instanceof TextView) {
+                    tv = (TextView) ((ViewGroup) v).getChildAt(0);
+                } else if (v instanceof TextView) {
+                    tv = (TextView) v;
+                } else {
+                    // fallback to avoid NPEs (shouldn't happen)
+                    tv = new TextView(v.getContext());
+                    tv.setLayoutParams(new ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                }
+            }
+        }
+
+        private class DisplayEntry {
+            boolean isHeader;
+            String headerLabel;
+            int itemIndex;
+        }
     }
 
     /**
@@ -365,7 +498,7 @@ public class RequestReceivedActivity extends AppCompatActivity {
      *
      * @param r older item (already updated locally by caller)
      * @param newStatus new status to write
-     * @param position adapter position (used to revert UI on failure)
+     * @param position index into items[] (NOT adapter position) used to revert UI on failure
      * @param oldStatus original status before change (used to revert on failure)
      */
     private void updateStatusForRequest(RequestItem r, String newStatus, int position, String oldStatus) {
@@ -375,7 +508,7 @@ public class RequestReceivedActivity extends AppCompatActivity {
         String projectId = r.projectId;
         String uploaderUid = currentUid;
 
-        Map<String, Object> updates = new HashMap<>();
+        Map<String, Object> updates = new java.util.HashMap<>();
         updates.put("status", newStatus);
         updates.put("decisionAt", ServerValue.TIMESTAMP);
 
@@ -397,6 +530,8 @@ public class RequestReceivedActivity extends AppCompatActivity {
                     sentRef.updateChildren(updates)
                             .addOnSuccessListener(u2 -> {
                                 Toast.makeText(RequestReceivedActivity.this, "Request " + newStatus, Toast.LENGTH_SHORT).show();
+                                // after success, refresh adapter to update any headers if needed
+                                try { adapter.rebuildAndNotify(); } catch (Exception ignored) {}
                             })
                             .addOnFailureListener(e2 -> {
                                 // revert local if sent update fails
@@ -404,7 +539,7 @@ public class RequestReceivedActivity extends AppCompatActivity {
                                 if (position >= 0 && position < items.size()) {
                                     RequestItem ri = items.get(position);
                                     ri.status = oldStatus;
-                                    runOnUiThread(() -> adapter.notifyItemChanged(position));
+                                    runOnUiThread(() -> adapter.rebuildAndNotify());
                                 }
                             });
                 })
@@ -414,7 +549,7 @@ public class RequestReceivedActivity extends AppCompatActivity {
                     if (position >= 0 && position < items.size()) {
                         RequestItem ri = items.get(position);
                         ri.status = oldStatus;
-                        runOnUiThread(() -> adapter.notifyItemChanged(position));
+                        runOnUiThread(() -> adapter.rebuildAndNotify());
                     }
                 });
     }
@@ -492,6 +627,73 @@ public class RequestReceivedActivity extends AppCompatActivity {
     private static String val(DataSnapshot s, String key) {
         try { Object v = s.child(key).getValue(); return v == null ? null : String.valueOf(v).trim(); }
         catch (Exception e) { return null; }
+    }
+
+    // ------------------ Date header helpers ------------------
+    // Create a pill-style TextView (centered) with full white text (0xFFFFFFFF).
+    private TextView makeDateHeaderView(String label) {
+        TextView tv = new TextView(this);
+
+        // Keep TextView WRAP_CONTENT; do not set MATCH_PARENT here.
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        tv.setLayoutParams(lp);
+
+        int padH = dp(14);
+        int padV = dp(6);
+        tv.setPadding(padH, padV, padH, padV);
+
+        tv.setText(label != null ? label : "");
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tv.setTypeface(tv.getTypeface(), android.graphics.Typeface.BOLD);
+        tv.setTextColor(0xFFFFFFFF); // full white
+        tv.setGravity(Gravity.CENTER);
+
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.RECTANGLE);
+        bg.setCornerRadius(dp(50));
+        bg.setColor(Color.parseColor("#03A9F4"));
+        tv.setBackground(bg);
+
+        return tv;
+    }
+
+    private String formatDateLabelForGrouping(long tsMillis) {
+        if (tsMillis <= 0) return "";
+        Calendar target = Calendar.getInstance();
+        target.setTimeInMillis(tsMillis);
+
+        Calendar now = Calendar.getInstance();
+
+        // reset to midnight for comparison
+        Calendar tMid = (Calendar) target.clone();
+        tMid.set(Calendar.HOUR_OF_DAY, 0);
+        tMid.set(Calendar.MINUTE, 0);
+        tMid.set(Calendar.SECOND, 0);
+        tMid.set(Calendar.MILLISECOND, 0);
+
+        Calendar nMid = (Calendar) now.clone();
+        nMid.set(Calendar.HOUR_OF_DAY, 0);
+        nMid.set(Calendar.MINUTE, 0);
+        nMid.set(Calendar.SECOND, 0);
+        nMid.set(Calendar.MILLISECOND, 0);
+
+        long diff = nMid.getTimeInMillis() - tMid.getTimeInMillis();
+        long days = diff / (24L * 60L * 60L * 1000L);
+
+        if (days == 0) return "Today";
+        if (days == 1) return "Yesterday";
+
+        java.util.Date d = new java.util.Date(tsMillis);
+        SimpleDateFormat sdf = new SimpleDateFormat("dd MMM yyyy", Locale.getDefault());
+        return sdf.format(d);
+    }
+
+    private int dp(int value) {
+        float density = getResources().getDisplayMetrics().density;
+        return Math.round(value * density);
     }
 
     // ----------------------------------------------------------------------------------------

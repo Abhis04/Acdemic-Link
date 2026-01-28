@@ -4,6 +4,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.text.Spannable;
 import android.text.SpannableString;
@@ -36,10 +37,16 @@ import com.google.firebase.database.ValueEventListener;
 
 import android.util.Log;
 
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Collections;
+import java.util.Date;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Calendar;
 
 /**
  * Faculty-facing activity: shows requests from students (reads from requestArchives).
@@ -48,6 +55,9 @@ import java.util.Map;
  *  - Compact card layout matching your provided reference, but reduced size (padding/text/gaps).
  *  - Accept/Reject buttons moved to Summary (see Summary.java).
  *  - View -> opens Summary activity with the project details (title, similarity, aiGenerated, abstract, methodology, files...)
+ *
+ * Modified: inserts date headers (Today / Yesterday / dd MMM yyyy) between groups of requests,
+ * similar to ChatsFragment grouping behavior. Date header now appears as centered oval/pill with white text.
  */
 public class RequestFromStudentsToFacultyActivity extends AppCompatActivity {
 
@@ -132,8 +142,35 @@ public class RequestFromStudentsToFacultyActivity extends AppCompatActivity {
                     return;
                 }
 
+                // Collect snapshots in a list (order by timestamp ascending as returned)
+                List<DataSnapshot> snaps = new ArrayList<>();
                 for (DataSnapshot child : snapshot.getChildren()) {
-                    requestsContainer.addView(makeRequestCardForFaculty(child));
+                    snaps.add(child);
+                }
+
+                // We want newest first like chat grouping — reverse while preserving stable grouping
+                Collections.reverse(snaps);
+
+                // Group by date label derived from timestamp
+                Map<String, List<DataSnapshot>> grouped = new LinkedHashMap<>();
+                for (DataSnapshot child : snaps) {
+                    long ts = getLongChild(child, "timestamp", 0L);
+                    String dateLabel = formatDateLabelForGrouping(ts);
+                    List<DataSnapshot> grp = grouped.get(dateLabel);
+                    if (grp == null) {
+                        grp = new ArrayList<>();
+                        grouped.put(dateLabel, grp);
+                    }
+                    grp.add(child);
+                }
+
+                // Build UI: for each group add a header then group items
+                for (Map.Entry<String, List<DataSnapshot>> e : grouped.entrySet()) {
+                    String header = e.getKey();
+                    requestsContainer.addView(makeDateHeader(header));
+                    for (DataSnapshot childSnap : e.getValue()) {
+                        requestsContainer.addView(makeRequestCardForFaculty(childSnap));
+                    }
                 }
             }
 
@@ -342,6 +379,17 @@ public class RequestFromStudentsToFacultyActivity extends AppCompatActivity {
         } catch (Exception e) { return def; }
     }
 
+    private long getLongChild(DataSnapshot parent, String key, long def) {
+        try {
+            Object v = parent.child(key).getValue();
+            if (v == null) return def;
+            if (v instanceof Number) return ((Number) v).longValue();
+            String s = v.toString().trim();
+            if (s.isEmpty()) return def;
+            return Long.parseLong(s);
+        } catch (Exception e) { return def; }
+    }
+
     private void goToLogin() {
         Intent i = new Intent(this, LoginOptionsActivity.class);
         i.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -371,5 +419,67 @@ public class RequestFromStudentsToFacultyActivity extends AppCompatActivity {
             String out = b.toString().trim();
             return out.isEmpty() ? email : out;
         } catch (Exception e) { return email != null ? email : "Unknown User"; }
+    }
+
+    // ------------------ Date header helpers (copied/adapted from ChatsFragment logic) ------------------
+    private View makeDateHeader(String label) {
+        // Create a pill-shaped TextView centered horizontally with white text
+        TextView tv = new TextView(this);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(8), 0, dp(6));
+        lp.gravity = Gravity.CENTER_HORIZONTAL;
+        tv.setLayoutParams(lp);
+
+        int padH = dp(14);
+        int padV = dp(6);
+        tv.setPadding(padH, padV, padH, padV);
+
+        tv.setText(label != null ? label : "");
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tv.setTypeface(tv.getTypeface(), android.graphics.Typeface.BOLD);
+        tv.setTextColor(0xFFFFFFFF); // full white as requested
+        tv.setGravity(Gravity.CENTER);
+
+        // background: pill (rounded rect) using the same primary color used earlier (#03A9F4)
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.RECTANGLE);
+        bg.setCornerRadius(dp(50)); // large radius -> pill
+        bg.setColor(Color.parseColor("#03A9F4"));
+        tv.setBackground(bg);
+
+        return tv;
+    }
+
+    private String formatDateLabelForGrouping(long tsMillis) {
+        if (tsMillis <= 0) return "";
+        Calendar target = Calendar.getInstance();
+        target.setTimeInMillis(tsMillis);
+
+        Calendar now = Calendar.getInstance();
+
+        // reset to midnight for comparison
+        Calendar tMid = (Calendar) target.clone();
+        tMid.set(Calendar.HOUR_OF_DAY, 0);
+        tMid.set(Calendar.MINUTE, 0);
+        tMid.set(Calendar.SECOND, 0);
+        tMid.set(Calendar.MILLISECOND, 0);
+
+        Calendar nMid = (Calendar) now.clone();
+        nMid.set(Calendar.HOUR_OF_DAY, 0);
+        nMid.set(Calendar.MINUTE, 0);
+        nMid.set(Calendar.SECOND, 0);
+        nMid.set(Calendar.MILLISECOND, 0);
+
+        long diff = nMid.getTimeInMillis() - tMid.getTimeInMillis();
+        long days = diff / (24L * 60L * 60L * 1000L);
+
+        if (days == 0) return "Today";
+        if (days == 1) return "Yesterday";
+
+        Date d = new Date(tsMillis);
+        SimpleDateFormat sdf = new SimpleDateFormat("dd MMM yyyy", Locale.getDefault());
+        return sdf.format(d);
     }
 }

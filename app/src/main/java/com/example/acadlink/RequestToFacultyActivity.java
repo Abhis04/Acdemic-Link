@@ -31,11 +31,19 @@ import com.google.firebase.database.FirebaseDatabase;
 
 import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
 
 import java.io.File;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Calendar;
 
 /**
  * Student-facing RequestToFacultyActivity.
@@ -46,6 +54,9 @@ import java.util.Map;
  *  - Upload visible only when archive.status == "Accepted" and not yet uploaded.
  *  - Upload action copies the archive entry to /projects/<id> and updates archive.status = "Uploaded".
  *  - Archive entry is NOT deleted (remains visible).
+ *
+ * Modified: inserts date headers (Today / Yesterday / dd MMM yyyy) between groups of requests,
+ * similar to ChatsFragment grouping behavior. Date header now appears as centered oval/pill with white text.
  */
 public class RequestToFacultyActivity extends AppCompatActivity {
 
@@ -112,7 +123,7 @@ public class RequestToFacultyActivity extends AppCompatActivity {
                 SharedPreferences ui = getSharedPreferences("UserInfo", MODE_PRIVATE);
                 if (myEmail == null) myEmail = ui.getString("email", null);
 
-                boolean any = false;
+                List<DataSnapshot> mineList = new ArrayList<>();
                 for (DataSnapshot child : snapshot.getChildren()) {
                     String uid = child.child("uid").getValue() != null ? child.child("uid").getValue().toString() : null;
                     String email = child.child("userEmail").getValue() != null ? child.child("userEmail").getValue().toString() : null;
@@ -124,14 +135,39 @@ public class RequestToFacultyActivity extends AppCompatActivity {
                     else if (myEmail != null && (myEmail.equalsIgnoreCase(email) || myEmail.equalsIgnoreCase(uploaderEmail))) mine = true;
 
                     if (mine) {
-                        View card = makeStudentRequestCard(child);
-                        requestsContainer.addView(card);
-                        any = true;
+                        mineList.add(child);
                     }
                 }
 
-                if (!any) {
+                if (mineList.isEmpty()) {
                     requestsContainer.addView(makeInfoCard("You have no requests."));
+                    return;
+                }
+
+                // Reverse so newest appear first (matching chat fragment style)
+                Collections.reverse(mineList);
+
+                // Group by date label
+                Map<String, List<DataSnapshot>> grouped = new LinkedHashMap<>();
+                for (DataSnapshot child : mineList) {
+                    long ts = getLongChild(child, "timestamp", 0L);
+                    String dateLabel = formatDateLabelForGrouping(ts);
+                    List<DataSnapshot> grp = grouped.get(dateLabel);
+                    if (grp == null) {
+                        grp = new ArrayList<>();
+                        grouped.put(dateLabel, grp);
+                    }
+                    grp.add(child);
+                }
+
+                // Build UI: add header then cards
+                for (Map.Entry<String, List<DataSnapshot>> e : grouped.entrySet()) {
+                    String header = e.getKey();
+                    requestsContainer.addView(makeDateHeader(header));
+                    for (DataSnapshot childSnap : e.getValue()) {
+                        View card = makeStudentRequestCard(childSnap);
+                        requestsContainer.addView(card);
+                    }
                 }
             }
 
@@ -326,6 +362,17 @@ public class RequestToFacultyActivity extends AppCompatActivity {
         }
     }
 
+    private long getLongChild(DataSnapshot parent, String key, long def) {
+        try {
+            Object v = parent.child(key).getValue();
+            if (v == null) return def;
+            if (v instanceof Number) return ((Number) v).longValue();
+            String s = v.toString().trim();
+            if (s.isEmpty()) return def;
+            return Long.parseLong(s);
+        } catch (Exception e) { return def; }
+    }
+
     private String capitalizeStatus(String raw) {
         if (raw == null || raw.isEmpty()) return "Pending";
         String lower = raw.toLowerCase(Locale.getDefault());
@@ -381,5 +428,67 @@ public class RequestToFacultyActivity extends AppCompatActivity {
     private int dp(int value) {
         float density = getResources().getDisplayMetrics().density;
         return Math.round(value * density);
+    }
+
+    // ------------------ Date header helpers (copied/adapted from ChatsFragment logic) ------------------
+    private View makeDateHeader(String label) {
+        // Create a pill-shaped TextView centered horizontally with white text
+        TextView tv = new TextView(this);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(8), 0, dp(6));
+        lp.gravity = Gravity.CENTER_HORIZONTAL;
+        tv.setLayoutParams(lp);
+
+        int padH = dp(14);
+        int padV = dp(6);
+        tv.setPadding(padH, padV, padH, padV);
+
+        tv.setText(label != null ? label : "");
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tv.setTypeface(tv.getTypeface(), android.graphics.Typeface.BOLD);
+        tv.setTextColor(0xFFFFFFFF); // full white as requested
+        tv.setGravity(Gravity.CENTER);
+
+        // background: pill (rounded rect) using the same primary color used earlier (#03A9F4)
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.RECTANGLE);
+        bg.setCornerRadius(dp(50)); // large radius -> pill
+        bg.setColor(Color.parseColor("#03A9F4"));
+        tv.setBackground(bg);
+
+        return tv;
+    }
+
+    private String formatDateLabelForGrouping(long tsMillis) {
+        if (tsMillis <= 0) return "";
+        Calendar target = Calendar.getInstance();
+        target.setTimeInMillis(tsMillis);
+
+        Calendar now = Calendar.getInstance();
+
+        // reset to midnight for comparison
+        Calendar tMid = (Calendar) target.clone();
+        tMid.set(Calendar.HOUR_OF_DAY, 0);
+        tMid.set(Calendar.MINUTE, 0);
+        tMid.set(Calendar.SECOND, 0);
+        tMid.set(Calendar.MILLISECOND, 0);
+
+        Calendar nMid = (Calendar) now.clone();
+        nMid.set(Calendar.HOUR_OF_DAY, 0);
+        nMid.set(Calendar.MINUTE, 0);
+        nMid.set(Calendar.SECOND, 0);
+        nMid.set(Calendar.MILLISECOND, 0);
+
+        long diff = nMid.getTimeInMillis() - tMid.getTimeInMillis();
+        long days = diff / (24L * 60L * 60L * 1000L);
+
+        if (days == 0) return "Today";
+        if (days == 1) return "Yesterday";
+
+        Date d = new Date(tsMillis);
+        SimpleDateFormat sdf = new SimpleDateFormat("dd MMM yyyy", Locale.getDefault());
+        return sdf.format(d);
     }
 }
